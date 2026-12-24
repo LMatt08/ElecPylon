@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <RootNamespace>BaslerScope.Pylon</RootNamespace>
+    <AssemblyName>BaslerScope.Pylon</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\BaslerScope.Core\BaslerScope.Core.csproj" />
+  </ItemGroup>
+</Project>

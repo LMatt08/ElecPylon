@@ -1,0 +1,23 @@
+## .NET / Visual Studio / IDE
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.log
+
+## Configuration locale machine (chemins SDK pylon)
+Directory.Build.props.local
+settings.json
+
+## Interdiction de commiter les binaires propriétaires Basler
+**/Basler.Pylon*.dll
+**/PylonC*.dll
+**/GCBase*.dll
+**/GenApi*.dll
+**/pylon*.dll
+
+## Captures d'essai locales
+captures/
+*.png
+!docs/**/*.png

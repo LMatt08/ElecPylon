@@ -1,0 +1,50 @@
+
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{827E0CD3-B72D-47B6-A68D-7590B98EB39B}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BaslerScope.Core", "src\BaslerScope.Core\BaslerScope.Core.csproj", "{3D12C296-D2DA-47FA-957B-F3569070E047}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BaslerScope.Pylon", "src\BaslerScope.Pylon\BaslerScope.Pylon.csproj", "{0CC8DB6B-DA56-40AB-90F2-2FF0EC90A7B3}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BaslerScope.App", "src\BaslerScope.App\BaslerScope.App.csproj", "{1D9674FB-F9EE-4CF9-910B-69AD5F20587F}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{0AB3BF05-4346-4AA6-1389-037BE0695223}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BaslerScope.Core.Tests", "tests\BaslerScope.Core.Tests\BaslerScope.Core.Tests.csproj", "{2ABFFDD2-C0A6-418B-846A-91A063771D45}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|x64 = Debug|x64
+		Release|x64 = Release|x64
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{3D12C296-D2DA-47FA-957B-F3569070E047}.Debug|x64.ActiveCfg = Debug|x64
+		{3D12C296-D2DA-47FA-957B-F3569070E047}.Debug|x64.Build.0 = Debug|x64
+		{3D12C296-D2DA-47FA-957B-F3569070E047}.Release|x64.ActiveCfg = Release|x64
+		{3D12C296-D2DA-47FA-957B-F3569070E047}.Release|x64.Build.0 = Release|x64
+		{0CC8DB6B-DA56-40AB-90F2-2FF0EC90A7B3}.Debug|x64.ActiveCfg = Debug|x64
+		{0CC8DB6B-DA56-40AB-90F2-2FF0EC90A7B3}.Debug|x64.Build.0 = Debug|x64
+		{0CC8DB6B-DA56-40AB-90F2-2FF0EC90A7B3}.Release|x64.ActiveCfg = Release|x64
+		{0CC8DB6B-DA56-40AB-90F2-2FF0EC90A7B3}.Release|x64.Build.0 = Release|x64
+		{1D9674FB-F9EE-4CF9-910B-69AD5F20587F}.Debug|x64.ActiveCfg = Debug|x64
+		{1D9674FB-F9EE-4CF9-910B-69AD5F20587F}.Debug|x64.Build.0 = Debug|x64
+		{1D9674FB-F9EE-4CF9-910B-69AD5F20587F}.Release|x64.ActiveCfg = Release|x64
+		{1D9674FB-F9EE-4CF9-910B-69AD5F20587F}.Release|x64.Build.0 = Release|x64
+		{2ABFFDD2-C0A6-418B-846A-91A063771D45}.Debug|x64.ActiveCfg = Debug|x64
+		{2ABFFDD2-C0A6-418B-846A-91A063771D45}.Debug|x64.Build.0 = Debug|x64
+		{2ABFFDD2-C0A6-418B-846A-91A063771D45}.Release|x64.ActiveCfg = Release|x64
+		{2ABFFDD2-C0A6-418B-846A-91A063771D45}.Release|x64.Build.0 = Release|x64
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{3D12C296-D2DA-47FA-957B-F3569070E047} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
+		{0CC8DB6B-DA56-40AB-90F2-2FF0EC90A7B3} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
+		{1D9674FB-F9EE-4CF9-910B-69AD5F20587F} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
+		{2ABFFDD2-C0A6-418B-846A-91A063771D45} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
+	EndGlobalSection
+EndGlobal

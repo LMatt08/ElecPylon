@@ -1,0 +1,21 @@
+<Project>
+  <Import Project="$(MSBuildThisFileDirectory)Directory.Build.props.local"
+          Condition="Exists('$(MSBuildThisFileDirectory)Directory.Build.props.local')" />
+
+  <PropertyGroup>
+    <PlatformTarget>x64</PlatformTarget>
+    <Platforms>x64</Platforms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+
+  <!-- Résolution du SDK Basler pylon (aucun binaire commité, référence ajoutée au Jalon 3) -->
+  <PropertyGroup>
+    <PylonDevDir Condition="'$(PylonDevDir)' == '' and '$(PYLON_DEV_DIR)' != ''">$(PYLON_DEV_DIR)</PylonDevDir>
+    <PylonDevDir Condition="'$(PylonDevDir)' == ''">C:\Program Files\Basler\pylon\Development\</PylonDevDir>
+    <PylonDevDir>$([MSBuild]::EnsureTrailingSlash('$(PylonDevDir)'))</PylonDevDir>
+    <PylonDotNetAssembly>$(PylonDevDir)Assemblies\Basler.Pylon\net8.0\x64\Basler.Pylon.dll</PylonDotNetAssembly>
+  </PropertyGroup>
+</Project>
