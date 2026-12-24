@@ -68,6 +68,8 @@ public sealed class MockCameraSource : ICameraSource
 
     public CameraCapabilities? Capabilities { get; }
 
+    public long TransportErrorCount => 0;
+
     public double ExposureUs
     {
         get => Volatile.Read(ref _exposureUs);
@@ -85,6 +87,7 @@ public sealed class MockCameraSource : ICameraSource
 
     public event FrameReceivedHandler? FrameReceived;
     public event Action<CameraConnectionState, string?>? StateChanged;
+    public event Action<double>? ExposureChanged;
 
     public async Task StartAsync(CancellationToken cancellationToken = default)
     {
@@ -114,9 +117,9 @@ public sealed class MockCameraSource : ICameraSource
             _lifecycleLock.Release();
         }
 
-        if (!started)
+        if (started)
         {
-            return;
+            ExposureChanged?.Invoke(ExposureUs);
         }
     }
 
@@ -167,6 +170,7 @@ public sealed class MockCameraSource : ICameraSource
     {
         ThrowIfDisposed();
         Volatile.Write(ref _exposureUs, DefaultExposureUs);
+        ExposureChanged?.Invoke(DefaultExposureUs);
     }
 
     public void Dispose()
@@ -188,7 +192,7 @@ public sealed class MockCameraSource : ICameraSource
         {
             try
             {
-                task.Wait(TimeSpan.FromSeconds(2));
+                task.Wait(TimeSpan.FromMilliseconds(250));
             }
             catch (AggregateException)
             {
@@ -206,7 +210,7 @@ public sealed class MockCameraSource : ICameraSource
         int maxX = Math.Max(1, _width - 1);
         for (int x = 0; x < _width; x++)
         {
-            // Dégradé continu 0..254 : ne touche jamais 255 pour isoler la zone saturée (test Zebra/Gamma).
+            // Dégradé continu 0..254 : ne touche jamais 255 à l'expo nominale pour isoler la zone saturée (test Zebra/Gamma).
             _gradientRow[x] = (byte)((x * 254) / maxX);
 
             // Bande sombre 8..48 simulant les boîtiers noirs sur PCB (test Gamma).
@@ -265,14 +269,19 @@ public sealed class MockCameraSource : ICameraSource
         int bandTop = _height / 4;
         int bandBottom = (_height * 3) / 4;
 
-        // Zone saturée à 255 (en haut à droite) pour valider le Zebra au Jalon 2.
+        // Zone saturée de référence à 255 (en haut à droite) pour valider le Zebra.
         int satStartX = Math.Min(_width - 1, (_width * 4) / 5);
         int satEndY = Math.Max(1, bandTop);
 
-        // Barre mobile claire (valeur 220 < 255) pour confirmer la fluidité du live.
+        // Barre mobile claire pour confirmer la fluidité du live.
         int barWidth = Math.Max(1, Math.Min(_width, Math.Max(4, _width / 64)));
         int barStartX = (int)((frameNumber * 6) % _width);
         int barEndX = Math.Min(_width, barStartX + barWidth);
+
+        // Gain visuel simulé selon l'exposition (exactement 256 == x1.0 à l'expo nominale 10 000 µs).
+        double exposureRatio = Volatile.Read(ref _exposureUs) / DefaultExposureUs;
+        int gainQ8 = Math.Clamp((int)Math.Round(Math.Sqrt(exposureRatio) * 256.0), 16, 2048);
+        byte barValue = (byte)Math.Clamp((220 * gainQ8) >> 8, 0, 254);
 
         Span<byte> buffer = _frameBuffer;
         ReadOnlySpan<byte> gradientRow = _gradientRow;
@@ -281,14 +290,19 @@ public sealed class MockCameraSource : ICameraSource
         for (int y = 0; y < _height; y++)
         {
             Span<byte> row = buffer.Slice(y * _width, _width);
+            ReadOnlySpan<byte> srcRow = y >= bandBottom ? darkRow : gradientRow;
 
-            if (y >= bandBottom)
+            if (gainQ8 == 256)
             {
-                darkRow.CopyTo(row);
+                srcRow.CopyTo(row);
             }
             else
             {
-                gradientRow.CopyTo(row);
+                for (int x = 0; x < _width; x++)
+                {
+                    int scaled = (srcRow[x] * gainQ8) >> 8;
+                    row[x] = (byte)(scaled > 255 ? 255 : scaled);
+                }
             }
 
             if (y < satEndY)
@@ -297,7 +311,7 @@ public sealed class MockCameraSource : ICameraSource
             }
             else if (y < bandBottom)
             {
-                row[barStartX..barEndX].Fill(220);
+                row[barStartX..barEndX].Fill(barValue);
             }
         }
     }

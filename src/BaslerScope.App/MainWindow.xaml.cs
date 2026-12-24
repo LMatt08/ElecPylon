@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -26,17 +27,22 @@ public partial class MainWindow : Window
     private static readonly SolidColorBrush ButtonActiveBorder = CreateFrozenBrush(0x60, 0xA5, 0xFA);
     private static readonly SolidColorBrush ButtonWarningBackground = CreateFrozenBrush(0xB4, 0x53, 0x09);
     private static readonly SolidColorBrush ButtonWarningBorder = CreateFrozenBrush(0xF5, 0x9E, 0x0B);
+    private static readonly SolidColorBrush StatusNormalBrush = CreateFrozenBrush(0xE0, 0xE0, 0xE0);
+    private static readonly SolidColorBrush StatusWarningBrush = CreateFrozenBrush(0xFC, 0xD3, 0x4D);
     private static readonly SolidColorBrush NotificationInfoBrush = CreateFrozenBrush(0x86, 0xEF, 0xAC);
     private static readonly SolidColorBrush NotificationErrorBrush = CreateFrozenBrush(0xFC, 0xA5, 0xA5);
 
     private readonly ICameraSource _camera;
-    private readonly bool _isMockFallback;
+    private readonly bool _isMockMode;
+    private readonly string? _sdkFallbackErrorType;
+    private readonly string? _startupNotice;
     private readonly string _settingsPath;
     private readonly FrameLutProcessor _lutProcessor;
     private readonly DispatcherTimer _statusTimer;
     private readonly DispatcherTimer _notificationTimer;
     private readonly DispatcherTimer _settingsSaveTimer;
     private readonly Action<CameraConnectionState, string?> _stateChangedCallback;
+    private readonly Action<double> _exposureChangedCallback;
 
     // Triple buffer SPSC lock-free (LatestImageOnly, zéro allocation en régime permanent).
     private readonly LatestFrameMailbox _mailbox = new();
@@ -53,6 +59,7 @@ public partial class MainWindow : Window
 
     private int _isClosing;
     private bool _suppressUiCallbacks;
+    private bool _suppressExposureSliderFeedback;
     private bool _settingsDirty;
 
     // État image et outils d'établi.
@@ -62,6 +69,7 @@ public partial class MainWindow : Window
     private int _currentFrameHeight;
     private int _lastReportedWidth;
     private int _lastReportedHeight;
+    private string? _lastReportedModel;
     private ImageOrientation _orientation;
     private string _captureDirectory;
     private bool _isFrozen;
@@ -79,10 +87,16 @@ public partial class MainWindow : Window
     private CameraConnectionState _latestState;
     private string? _latestStateDetail;
 
-    public MainWindow(ICameraSource camera, bool isMockFallback)
+    public MainWindow(
+        ICameraSource camera,
+        bool isMockMode,
+        string? sdkFallbackErrorType = null,
+        string? startupNotice = null)
     {
         _camera = camera ?? throw new ArgumentNullException(nameof(camera));
-        _isMockFallback = isMockFallback;
+        _isMockMode = isMockMode;
+        _sdkFallbackErrorType = sdkFallbackErrorType;
+        _startupNotice = startupNotice;
         _latestState = camera.State;
 
         _settingsPath = SettingsStore.GetDefaultSettingsPath();
@@ -99,6 +113,7 @@ public partial class MainWindow : Window
         ImageZoomHost.RenderTransform = zoomGroup;
 
         _stateChangedCallback = OnCameraStateChanged;
+        _exposureChangedCallback = OnCameraExposureChanged;
 
         _statusTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
         {
@@ -119,7 +134,7 @@ public partial class MainWindow : Window
         _settingsSaveTimer.Tick += OnSettingsSaveTimerTick;
 
         SyncUiFromState();
-        UpdateStaticHeader();
+        RefreshCameraHeaderAndExposureControls();
 
         Loaded += OnLoaded;
         Closing += OnClosing;
@@ -146,9 +161,15 @@ public partial class MainWindow : Window
     {
         _camera.FrameReceived += OnFrameReceived;
         _camera.StateChanged += _stateChangedCallback;
+        _camera.ExposureChanged += _exposureChangedCallback;
 
         CompositionTarget.Rendering += OnCompositionTargetRendering;
         _statusTimer.Start();
+
+        if (!string.IsNullOrWhiteSpace(_startupNotice))
+        {
+            ShowNotification(_startupNotice, isError: true);
+        }
 
         try
         {
@@ -158,6 +179,7 @@ public partial class MainWindow : Window
         {
             _latestState = CameraConnectionState.Faulted;
             _latestStateDetail = ex.Message;
+            RefreshCameraHeaderAndExposureControls();
             UpdateStatusBar();
         }
     }
@@ -184,6 +206,7 @@ public partial class MainWindow : Window
 
         _camera.FrameReceived -= OnFrameReceived;
         _camera.StateChanged -= _stateChangedCallback;
+        _camera.ExposureChanged -= _exposureChangedCallback;
 
         _camera.Dispose();
     }
@@ -195,11 +218,49 @@ public partial class MainWindow : Window
             return;
         }
 
-        _latestState = state;
-        _latestStateDetail = detail;
-
         // Jamais d'Invoke synchrone depuis un callback caméra.
-        Dispatcher.BeginInvoke(DispatcherPriority.Background, UpdateStatusBar);
+        Dispatcher.BeginInvoke(
+            DispatcherPriority.Background,
+            () =>
+            {
+                if (Volatile.Read(ref _isClosing) != 0)
+                {
+                    return;
+                }
+
+                _latestState = state;
+                _latestStateDetail = detail;
+
+                if (state != CameraConnectionState.Grabbing)
+                {
+                    _timestampCount = 0;
+                    _timestampHead = 0;
+                }
+
+                RefreshCameraHeaderAndExposureControls();
+                UpdateStatusBar();
+            });
+    }
+
+    private void OnCameraExposureChanged(double actualExposureUs)
+    {
+        if (Volatile.Read(ref _isClosing) != 0)
+        {
+            return;
+        }
+
+        // Jamais d'Invoke synchrone depuis un thread caméra.
+        Dispatcher.BeginInvoke(
+            DispatcherPriority.Background,
+            () =>
+            {
+                if (Volatile.Read(ref _isClosing) != 0)
+                {
+                    return;
+                }
+
+                ApplyCameraExposureToUi(actualExposureUs);
+            });
     }
 
     private void OnFrameReceived(in FrameView frame)
@@ -316,6 +377,60 @@ public partial class MainWindow : Window
         _lastObservedMailboxOverwrites = currentOverwrites;
     }
 
+    private void ApplyCameraExposureToUi(double actualExposureUs)
+    {
+        if (actualExposureUs <= 0.0 || double.IsNaN(actualExposureUs) || double.IsInfinity(actualExposureUs))
+        {
+            return;
+        }
+
+        CameraCapabilities? caps = _camera.Capabilities;
+        double minUs = caps is not null ? Math.Max(1.0, caps.MinExposureUs) : 50.0;
+        double sliderMaxUs = caps is not null
+            ? ExposureScale.GetEffectiveSliderMaxUs(minUs, Math.Max(minUs, caps.MaxExposureUs))
+            : ExposureScale.ErgonomicMaxExposureUs;
+
+        _suppressExposureSliderFeedback = true;
+        try
+        {
+            // Garde-fou anti-boucle : si la valeur lue dépasse le plafond ergonomique (500 ms),
+            // on cale le curseur à 1.0 et on affiche la vraie valeur en ms sans réécrire 500 ms dans la caméra.
+            double normalized = actualExposureUs >= sliderMaxUs
+                ? 1.0
+                : ExposureScale.ExposureToNormalized(actualExposureUs, minUs, sliderMaxUs);
+
+            ExposureSlider.Value = normalized;
+            ExposureValueText.Text = ExposureScale.FormatExposure(actualExposureUs);
+            ExposureValueText.ToolTip = string.Create(CultureInfo.InvariantCulture, $"{actualExposureUs:0.#} µs");
+        }
+        finally
+        {
+            _suppressExposureSliderFeedback = false;
+        }
+    }
+
+    private void TriggerAutoExposure()
+    {
+        CameraCapabilities? caps = _camera.Capabilities;
+        if (!IsCameraInteractiveState(_latestState) || caps is null)
+        {
+            ShowNotification("Caméra non connectée.", isError: false);
+            return;
+        }
+
+        if (!caps.SupportsAutoExposureOnce)
+        {
+            ShowNotification("Auto-exposition (Once) non supportée par cette caméra.", isError: true);
+            return;
+        }
+
+        _camera.TriggerAutoExposureOnce();
+        ShowNotification("Auto-exposition (Once) lancée...", isError: false);
+    }
+
+    private static bool IsCameraInteractiveState(CameraConnectionState state) =>
+        state is CameraConnectionState.Connected or CameraConnectionState.Grabbing;
+
     private void ToggleFreeze()
     {
         SetFrozen(!_isFrozen);
@@ -330,7 +445,6 @@ public partial class MainWindow : Window
 
         if (freeze)
         {
-            // Comptabilise les éventuels skips Live survenus juste avant le gel.
             AccumulateLiveUiSkips();
             _isFrozen = true;
             _timestampCount = 0;
@@ -338,8 +452,6 @@ public partial class MainWindow : Window
         }
         else
         {
-            // Consomme immédiatement la trame en attente éventuelle issue de la période Freeze
-            // afin qu'elle ne déclenche pas de faux UI skip à la reprise du Live.
             if (_mailbox.TryAcquireLatest(out LatestFrameView freshFrame))
             {
                 PresentFrame(in freshFrame);
@@ -693,6 +805,55 @@ public partial class MainWindow : Window
         UpdateFolderTooltip();
     }
 
+    private void RefreshCameraHeaderAndExposureControls()
+    {
+        CameraCapabilities? caps = _camera.Capabilities;
+        string model = caps?.ModelName ?? (_isMockMode ? "MockCam-Mono8" : "Basler GigE (attente)");
+
+        if (!string.Equals(model, _lastReportedModel, StringComparison.Ordinal))
+        {
+            _lastReportedModel = model;
+
+            if (!string.IsNullOrWhiteSpace(_sdkFallbackErrorType))
+            {
+                Title = $"BaslerScopeViewer — {model} [FALLBACK SDK: {_sdkFallbackErrorType}]";
+                ModelText.Text = $"Caméra: {model} [FALLBACK SDK: {_sdkFallbackErrorType}]";
+                ModelText.Foreground = StatusWarningBrush;
+                ModelText.ToolTip = _startupNotice;
+            }
+            else if (_isMockMode)
+            {
+                Title = $"BaslerScopeViewer — {model} [--mock]";
+                ModelText.Text = $"Caméra: {model} (--mock)";
+                ModelText.Foreground = StatusNormalBrush;
+                ModelText.ToolTip = "Mode simulation demandé via --mock";
+            }
+            else
+            {
+                Title = $"BaslerScopeViewer — {model}";
+                ModelText.Text = $"Caméra: {model}";
+                ModelText.Foreground = StatusNormalBrush;
+                ModelText.ToolTip = null;
+            }
+        }
+
+        bool interactive = IsCameraInteractiveState(_latestState) && caps is not null;
+        ExposureSlider.IsEnabled = interactive;
+        AutoExposureButton.IsEnabled = interactive && caps!.SupportsAutoExposureOnce;
+
+        if (caps is not null)
+        {
+            double minUs = Math.Max(1.0, caps.MinExposureUs);
+            double sliderMaxUs = ExposureScale.GetEffectiveSliderMaxUs(minUs, Math.Max(minUs, caps.MaxExposureUs));
+            ExposureSlider.ToolTip = $"Exposition log : {ExposureScale.FormatExposure(minUs)} .. {ExposureScale.FormatExposure(sliderMaxUs)}";
+
+            if (interactive)
+            {
+                ApplyCameraExposureToUi(_camera.ExposureUs);
+            }
+        }
+    }
+
     private void UpdateFolderTooltip()
     {
         FolderButton.ToolTip = $"Dossier de capture : {_captureDirectory}";
@@ -777,6 +938,11 @@ public partial class MainWindow : Window
         {
             case Key.Space:
                 ToggleFreeze();
+                e.Handled = true;
+                break;
+
+            case Key.A:
+                TriggerAutoExposure();
                 e.Handled = true;
                 break;
 
@@ -926,6 +1092,30 @@ public partial class MainWindow : Window
 
     private void OnFreezeClick(object sender, RoutedEventArgs e) => ToggleFreeze();
 
+    private void OnExposureSliderValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (_suppressExposureSliderFeedback || _suppressUiCallbacks || !IsInitialized)
+        {
+            return;
+        }
+
+        CameraCapabilities? caps = _camera.Capabilities;
+        if (caps is null || !IsCameraInteractiveState(_latestState))
+        {
+            return;
+        }
+
+        double minUs = Math.Max(1.0, caps.MinExposureUs);
+        double sliderMaxUs = ExposureScale.GetEffectiveSliderMaxUs(minUs, Math.Max(minUs, caps.MaxExposureUs));
+        double targetUs = ExposureScale.NormalizedToExposure(e.NewValue, minUs, sliderMaxUs);
+
+        ExposureValueText.Text = ExposureScale.FormatExposure(targetUs);
+        ExposureValueText.ToolTip = string.Create(CultureInfo.InvariantCulture, $"{targetUs:0.#} µs");
+        _camera.ExposureUs = targetUs;
+    }
+
+    private void OnAutoExposureClick(object sender, RoutedEventArgs e) => TriggerAutoExposure();
+
     private void OnGammaSliderValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (_suppressUiCallbacks || !IsInitialized)
@@ -970,7 +1160,7 @@ public partial class MainWindow : Window
 
     private double ComputeRollingFps(long nowTicks)
     {
-        if (_isFrozen)
+        if (_isFrozen || _latestState != CameraConnectionState.Grabbing)
         {
             return 0.0;
         }
@@ -1015,15 +1205,6 @@ public partial class MainWindow : Window
         UpdateStatusBar();
     }
 
-    private void UpdateStaticHeader()
-    {
-        string model = _camera.Capabilities?.ModelName ?? "Inconnue";
-        Title = _isMockFallback
-            ? $"BaslerScopeViewer — {model} (fallback mock)"
-            : $"BaslerScopeViewer — {model}";
-        ModelText.Text = _isMockFallback ? $"Caméra: {model} (mock fallback)" : $"Caméra: {model}";
-    }
-
     private void UpdateStatusBar()
     {
         AccumulateLiveUiSkips();
@@ -1048,5 +1229,9 @@ public partial class MainWindow : Window
             : $"État: {_latestState} ({detail})";
 
         UiSkipText.Text = $"UI skip: {_liveUiSkipCount}";
+
+        long transportErrors = _camera.TransportErrorCount;
+        TransportErrorText.Text = $"Err. réseau: {transportErrors}";
+        TransportErrorText.Foreground = transportErrors > 0 ? StatusWarningBrush : StatusNormalBrush;
     }
 }

@@ -58,5 +58,5 @@ dotnet run --project src/BaslerScope.App/BaslerScope.App.csproj -c Release -p:Pl
 ## État d'avancement
 - [x] Jalon 1 — Socle `x64`, `BaslerScope.Core`, mire `MockCameraSource`, triple buffer SPSC et affichage WPF
 - [x] Jalon 2 — Outils d'établi (LUT Gamma/Zebra, orientation, zoom/pan, Freeze, `Ctrl+C`, export PNG, `settings.json`)
-- [ ] Jalon 3 — Couche `BaslerScope.Pylon` (acquisition GigE SFNC 1.x/2.x, exposition + Auto Once, reconnexion auto)
+- [x] Jalon 3 — Couche `BaslerScope.Pylon` (acquisition GigE SFNC 1.x/2.x, exposition + Auto Once, reconnexion auto)
 - [ ] Jalon 4 — Validation sur banc réel (`acA1600-20gm`)

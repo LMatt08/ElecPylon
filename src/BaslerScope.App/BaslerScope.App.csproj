@@ -10,5 +10,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\BaslerScope.Core\BaslerScope.Core.csproj" />
+    <ProjectReference Include="..\BaslerScope.Pylon\BaslerScope.Pylon.csproj" />
   </ItemGroup>
 </Project>

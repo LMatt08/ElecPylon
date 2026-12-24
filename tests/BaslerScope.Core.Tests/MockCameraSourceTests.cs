@@ -146,10 +146,14 @@ public sealed class MockCameraSourceTests
     }
 
     [Fact]
-    public void ExposureUs_IsClampedToCapabilities()
+    public void ExposureUs_IsClampedToCapabilities_AndAutoOnceNotifiesExposureChanged()
     {
         using var source = new MockCameraSource();
         CameraCapabilities caps = source.Capabilities!;
+        double? notifiedExposure = null;
+        source.ExposureChanged += value => notifiedExposure = value;
+
+        Assert.Equal(0, source.TransportErrorCount);
 
         source.ExposureUs = -10.0;
         Assert.Equal(caps.MinExposureUs, source.ExposureUs);
@@ -159,6 +163,7 @@ public sealed class MockCameraSourceTests
 
         source.TriggerAutoExposureOnce();
         Assert.InRange(source.ExposureUs, caps.MinExposureUs, caps.MaxExposureUs);
+        Assert.Equal(source.ExposureUs, notifiedExposure);
     }
 
     [Fact]

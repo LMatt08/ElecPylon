@@ -9,6 +9,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
     <Deterministic>true</Deterministic>
+    <!-- Microsoft.SourceLink.GitHub du SDK 10.0.405 rejette les hash Git SHA-256 (64 hex chars) -->
+    <EnableSourceLink>false</EnableSourceLink>
   </PropertyGroup>
 
   <!-- Résolution du SDK Basler pylon (aucun binaire commité, référence ajoutée au Jalon 3) -->
