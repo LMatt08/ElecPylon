@@ -33,8 +33,8 @@ public partial class App : Application
             }
             catch (Exception ex) when (ex is DllNotFoundException or FileNotFoundException or BadImageFormatException or TypeInitializationException)
             {
-                Exception root = ex is TypeInitializationException { InnerException: not null } tie
-                    ? tie.InnerException
+                Exception root = ex is TypeInitializationException { InnerException: Exception inner }
+                    ? inner
                     : ex;
 
                 camera = new MockCameraSource();

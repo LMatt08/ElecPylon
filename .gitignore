@@ -1,14 +1,32 @@
-## .NET / Visual Studio / IDE
+## .NET / Visual Studio / VS Code / IDE
 bin/
 obj/
 .vs/
+.vscode/
 *.user
 *.suo
+*.pdb
 *.log
+[Nn]u[Gg]et.[Cc]onfig
 
-## Configuration locale machine (chemins SDK pylon)
+## Configuration locale machine, secrets et certificats
 Directory.Build.props.local
+*.local
+.env*
+*.env*
+*.key
+*.pem
+*.pfx
 settings.json
+**/settings.json
+
+## Dossiers cachés de sessions / agents IA (conserve .agents/ suivi par le projet)
+.gemini/
+.claude/
+.cursor/
+.windsurf/
+.copilot/
+.aider*
 
 ## Interdiction de commiter les binaires propriétaires Basler
 **/Basler.Pylon*.dll
@@ -17,7 +35,13 @@ settings.json
 **/GenApi*.dll
 **/pylon*.dll
 
-## Captures d'essai locales
+## Captures et images d'essai locales
 captures/
+Img/
 *.png
+*.jpg
+*.jpeg
+*.bmp
+*.tif
+*.tiff
 !docs/**/*.png

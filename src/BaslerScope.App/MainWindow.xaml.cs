@@ -5,6 +5,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -17,6 +18,7 @@ namespace BaslerScope.App;
 public partial class MainWindow : Window
 {
     private const int FpsBufferCapacity = 256;
+    private const double StandardDpi = 96.0;
     private const double MinZoom = 0.05;
     private const double MaxZoom = 32.0;
     private const double WheelZoomFactor = 1.15;
@@ -40,7 +42,6 @@ public partial class MainWindow : Window
     private readonly FrameLutProcessor _lutProcessor;
     private readonly DispatcherTimer _statusTimer;
     private readonly DispatcherTimer _notificationTimer;
-    private readonly DispatcherTimer _settingsSaveTimer;
     private readonly Action<CameraConnectionState, string?> _stateChangedCallback;
     private readonly Action<double> _exposureChangedCallback;
 
@@ -57,9 +58,18 @@ public partial class MainWindow : Window
     private readonly ScaleTransform _zoomScaleTransform = new(1.0, 1.0, 0.0, 0.0);
     private readonly TranslateTransform _panTranslateTransform = new(0.0, 0.0);
 
+    // Annotations vectorielles en coordonnées capteur (socle Jalons 6 & 7 + réticule Jalon 5).
+    private readonly List<VectorAnnotation> _userAnnotations = [];
+    private IReadOnlyList<VectorAnnotation> _cachedReticleAnnotations = [];
+    private List<VectorAnnotation> _combinedAnnotations = [];
+    private int _reticleCachedWidth;
+    private int _reticleCachedHeight;
+    private bool _annotationsDirty = true;
+
     private int _isClosing;
     private bool _suppressUiCallbacks;
     private bool _suppressExposureSliderFeedback;
+    private bool _isGammaThumbDragging;
     private bool _settingsDirty;
 
     // État image et outils d'établi.
@@ -72,6 +82,7 @@ public partial class MainWindow : Window
     private string? _lastReportedModel;
     private ImageOrientation _orientation;
     private string _captureDirectory;
+    private bool _reticleEnabled;
     private bool _isFrozen;
     private bool _isFitMode = true;
     private double _zoom = 1.0;
@@ -100,8 +111,11 @@ public partial class MainWindow : Window
         _latestState = camera.State;
 
         _settingsPath = SettingsStore.GetDefaultSettingsPath();
-        AppSettings initialSettings = SettingsStore.Load(_settingsPath);
+        string legacySettingsPath = SettingsStore.GetLegacySettingsPath();
+        AppSettings initialSettings = SettingsStore.LoadOrMigrate(_settingsPath, legacySettingsPath);
+
         _lutProcessor = new FrameLutProcessor(initialSettings.Gamma, initialSettings.ZebraEnabled);
+        _reticleEnabled = initialSettings.ReticleEnabled;
         _orientation = initialSettings.ToOrientation();
         _captureDirectory = initialSettings.CaptureDirectory;
 
@@ -111,6 +125,14 @@ public partial class MainWindow : Window
         zoomGroup.Children.Add(_zoomScaleTransform);
         zoomGroup.Children.Add(_panTranslateTransform);
         ImageZoomHost.RenderTransform = zoomGroup;
+
+        // Sauvegarde Gamma uniquement à la fin d'ajustement du curseur (zéro écriture disque pendant le glissement).
+        GammaSlider.AddHandler(Thumb.DragStartedEvent, new DragStartedEventHandler(OnGammaSliderDragStarted));
+        GammaSlider.AddHandler(Thumb.DragCompletedEvent, new DragCompletedEventHandler(OnGammaSliderDragCompleted));
+        GammaSlider.AddHandler(
+            UIElement.PreviewMouseLeftButtonUpEvent,
+            new MouseButtonEventHandler(OnGammaSliderPreviewMouseLeftButtonUp),
+            handledEventsToo: true);
 
         _stateChangedCallback = OnCameraStateChanged;
         _exposureChangedCallback = OnCameraExposureChanged;
@@ -126,12 +148,6 @@ public partial class MainWindow : Window
             Interval = TimeSpan.FromSeconds(3.5)
         };
         _notificationTimer.Tick += OnNotificationTimerTick;
-
-        _settingsSaveTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
-        {
-            Interval = TimeSpan.FromMilliseconds(350)
-        };
-        _settingsSaveTimer.Tick += OnSettingsSaveTimerTick;
 
         SyncUiFromState();
         RefreshCameraHeaderAndExposureControls();
@@ -196,13 +212,8 @@ public partial class MainWindow : Window
         _statusTimer.Tick -= OnStatusTimerTick;
         _notificationTimer.Stop();
         _notificationTimer.Tick -= OnNotificationTimerTick;
-        _settingsSaveTimer.Stop();
-        _settingsSaveTimer.Tick -= OnSettingsSaveTimerTick;
 
-        if (_settingsDirty)
-        {
-            SaveSettingsNow();
-        }
+        SaveSettingsIfDirty();
 
         _camera.FrameReceived -= OnFrameReceived;
         _camera.StateChanged -= _stateChangedCallback;
@@ -218,7 +229,6 @@ public partial class MainWindow : Window
             return;
         }
 
-        // Jamais d'Invoke synchrone depuis un callback caméra.
         Dispatcher.BeginInvoke(
             DispatcherPriority.Background,
             () =>
@@ -249,7 +259,6 @@ public partial class MainWindow : Window
             return;
         }
 
-        // Jamais d'Invoke synchrone depuis un thread caméra.
         Dispatcher.BeginInvoke(
             DispatcherPriority.Background,
             () =>
@@ -304,21 +313,29 @@ public partial class MainWindow : Window
 
         bool resolutionChanged = _bitmap is null || _bitmap.PixelWidth != width || _bitmap.PixelHeight != height;
 
-        // Branche froide : allocation unique du WriteableBitmap tant que la résolution est stable.
+        // Branche froide : allocation unique du WriteableBitmap (96 DPI) tant que la résolution est stable.
         if (resolutionChanged)
         {
-            _bitmap = new WriteableBitmap(width, height, 96, 96, PixelFormats.Bgra32, null);
+            _bitmap = new WriteableBitmap(width, height, StandardDpi, StandardDpi, PixelFormats.Bgra32, null);
             _dirtyRect = new Int32Rect(0, 0, width, height);
             _currentFrameWidth = width;
             _currentFrameHeight = height;
+            _annotationsDirty = true;
             LiveImage.Source = _bitmap;
         }
 
         RenderMono8WithLut(frame.Pixels, width, height, _bitmap!, _dirtyRect, includeZebra: true);
 
-        if (resolutionChanged && _isFitMode)
+        if (resolutionChanged)
         {
-            ApplyFitView();
+            if (_isFitMode)
+            {
+                ApplyFitView();
+            }
+            else
+            {
+                RefreshAnnotationOverlay();
+            }
         }
 
         return true;
@@ -362,6 +379,50 @@ public partial class MainWindow : Window
         }
     }
 
+    private IReadOnlyList<VectorAnnotation> GetActiveAnnotations(int sensorWidth, int sensorHeight)
+    {
+        if (sensorWidth <= 0 || sensorHeight <= 0)
+        {
+            return [];
+        }
+
+        if (_reticleEnabled && (_reticleCachedWidth != sensorWidth || _reticleCachedHeight != sensorHeight || _cachedReticleAnnotations.Count == 0))
+        {
+            _cachedReticleAnnotations = ReticleAnnotationBuilder.BuildCenterReticle(sensorWidth, sensorHeight);
+            _reticleCachedWidth = sensorWidth;
+            _reticleCachedHeight = sensorHeight;
+            _annotationsDirty = true;
+        }
+        else if (!_reticleEnabled && _cachedReticleAnnotations.Count > 0)
+        {
+            _cachedReticleAnnotations = [];
+            _annotationsDirty = true;
+        }
+
+        if (_annotationsDirty)
+        {
+            _combinedAnnotations = new List<VectorAnnotation>(_cachedReticleAnnotations.Count + _userAnnotations.Count);
+            _combinedAnnotations.AddRange(_cachedReticleAnnotations);
+            _combinedAnnotations.AddRange(_userAnnotations);
+            _annotationsDirty = false;
+        }
+
+        return _combinedAnnotations;
+    }
+
+    private void RefreshAnnotationOverlay()
+    {
+        IReadOnlyList<VectorAnnotation> active = GetActiveAnnotations(_currentFrameWidth, _currentFrameHeight);
+        AnnotationOverlay.UpdateView(
+            active,
+            _orientation,
+            _currentFrameWidth,
+            _currentFrameHeight,
+            _zoom,
+            _panX,
+            _panY);
+    }
+
     private void AccumulateLiveUiSkips()
     {
         long currentOverwrites = _mailbox.OverwrittenFrames;
@@ -393,8 +454,6 @@ public partial class MainWindow : Window
         _suppressExposureSliderFeedback = true;
         try
         {
-            // Garde-fou anti-boucle : si la valeur lue dépasse le plafond ergonomique (500 ms),
-            // on cale le curseur à 1.0 et on affiche la vraie valeur en ms sans réécrire 500 ms dans la caméra.
             double normalized = actualExposureUs >= sliderMaxUs
                 ? 1.0
                 : ExposureScale.ExposureToNormalized(actualExposureUs, minUs, sliderMaxUs);
@@ -494,10 +553,18 @@ public partial class MainWindow : Window
                 _panY = cy - (newV * _zoom);
                 ApplyZoomPanTransform();
             }
+            else
+            {
+                RefreshAnnotationOverlay();
+            }
+        }
+        else
+        {
+            RefreshAnnotationOverlay();
         }
 
         UpdateOrientationButtonsVisuals();
-        ScheduleSettingsSave();
+        SaveSettingsNow();
     }
 
     private void ToggleFlipHorizontal()
@@ -526,12 +593,22 @@ public partial class MainWindow : Window
         _lutProcessor.ZebraEnabled = !_lutProcessor.ZebraEnabled;
         UpdateZebraButtonVisuals();
         RefreshDisplayedFrameFromHeldSlot();
-        ScheduleSettingsSave();
+        SaveSettingsNow();
     }
 
-    private void SetGamma(double gamma)
+    private void ToggleReticle()
+    {
+        _reticleEnabled = !_reticleEnabled;
+        _annotationsDirty = true;
+        UpdateReticleButtonVisuals();
+        RefreshAnnotationOverlay();
+        SaveSettingsNow();
+    }
+
+    private void SetGamma(double gamma, bool persistImmediately)
     {
         double clamped = Math.Clamp(gamma, FrameLutProcessor.MinGamma, FrameLutProcessor.MaxGamma);
+        bool changed = Math.Abs(_lutProcessor.Gamma - clamped) > 1e-6;
         _lutProcessor.Gamma = clamped;
 
         _suppressUiCallbacks = true;
@@ -549,8 +626,16 @@ public partial class MainWindow : Window
             _suppressUiCallbacks = false;
         }
 
-        RefreshDisplayedFrameFromHeldSlot();
-        ScheduleSettingsSave();
+        if (changed)
+        {
+            _settingsDirty = true;
+            RefreshDisplayedFrameFromHeldSlot();
+        }
+
+        if (persistImmediately)
+        {
+            SaveSettingsIfDirty();
+        }
     }
 
     private void ApplyFitView()
@@ -565,6 +650,7 @@ public partial class MainWindow : Window
         if (vw <= 0 || vh <= 0 || iw <= 0 || ih <= 0)
         {
             ZoomValueText.Text = "Fit";
+            RefreshAnnotationOverlay();
             return;
         }
 
@@ -622,16 +708,24 @@ public partial class MainWindow : Window
         ZoomValueText.Text = _isFitMode
             ? $"Fit {_zoom * 100.0:0}%"
             : $"{_zoom * 100.0:0}%";
+
+        RefreshAnnotationOverlay();
     }
 
-    private BitmapSource? CreateCleanExportBitmap()
+    /// <summary>
+    /// Construit l'image d'export avec Gamma + Orientation appliqués, toujours sans Zebra,
+    /// en mode Brut (<paramref name="includeAnnotations"/> = <c>false</c>) ou Annoté (<c>true</c>) à 96.0 DPI exacts.
+    /// </summary>
+    private BitmapSource? CreateExportBitmap(bool includeAnnotations, out int exportedAnnotationCount)
     {
+        exportedAnnotationCount = 0;
+
         if (!_mailbox.TryGetCurrent(out LatestFrameView frame) || frame.Width <= 0 || frame.Height <= 0)
         {
             return null;
         }
 
-        var cleanBitmap = new WriteableBitmap(frame.Width, frame.Height, 96, 96, PixelFormats.Bgra32, null);
+        var cleanBitmap = new WriteableBitmap(frame.Width, frame.Height, StandardDpi, StandardDpi, PixelFormats.Bgra32, null);
         RenderMono8WithLut(
             frame.Pixels,
             frame.Width,
@@ -641,19 +735,66 @@ public partial class MainWindow : Window
             includeZebra: false);
         cleanBitmap.Freeze();
 
+        BitmapSource orientedBitmap;
         if (_orientation.IsIdentity)
         {
-            return cleanBitmap;
+            orientedBitmap = cleanBitmap;
+        }
+        else
+        {
+            var transformed = new TransformedBitmap(cleanBitmap, BuildOrientationTransform(_orientation));
+            transformed.Freeze();
+            orientedBitmap = transformed;
         }
 
-        var oriented = new TransformedBitmap(cleanBitmap, BuildOrientationTransform(_orientation));
-        oriented.Freeze();
-        return oriented;
+        if (!includeAnnotations)
+        {
+            return orientedBitmap;
+        }
+
+        (int orientedW, int orientedH) = _orientation.GetOrientedSize(frame.Width, frame.Height);
+        IReadOnlyList<VectorAnnotation> activeAnnotations = GetActiveAnnotations(frame.Width, frame.Height);
+        exportedAnnotationCount = activeAnnotations.Count;
+
+        double visualScale = Math.Max(1.0, Math.Max(orientedW, orientedH) / 1200.0);
+
+        var drawingVisual = new DrawingVisual();
+        RenderOptions.SetBitmapScalingMode(drawingVisual, BitmapScalingMode.NearestNeighbor);
+
+        using (DrawingContext dc = drawingVisual.RenderOpen())
+        {
+            dc.DrawImage(orientedBitmap, new Rect(0.0, 0.0, orientedW, orientedH));
+
+            if (activeAnnotations.Count > 0)
+            {
+                AnnotationOverlayLayer.DrawAnnotations(
+                    dc,
+                    activeAnnotations,
+                    _orientation,
+                    frame.Width,
+                    frame.Height,
+                    scale: 1.0,
+                    offsetX: 0.0,
+                    offsetY: 0.0,
+                    visualScale: visualScale,
+                    pixelsPerDip: 1.0);
+            }
+        }
+
+        var renderTarget = new RenderTargetBitmap(
+            orientedW,
+            orientedH,
+            StandardDpi,
+            StandardDpi,
+            PixelFormats.Pbgra32);
+        renderTarget.Render(drawingVisual);
+        renderTarget.Freeze();
+        return renderTarget;
     }
 
-    private void CopyCurrentFrameToClipboard()
+    private void CopyFrameToClipboard(bool includeAnnotations)
     {
-        BitmapSource? exportBitmap = CreateCleanExportBitmap();
+        BitmapSource? exportBitmap = CreateExportBitmap(includeAnnotations, out int annotationCount);
         if (exportBitmap is null)
         {
             ShowNotification("Aucune image disponible à copier.", isError: false);
@@ -666,7 +807,10 @@ public partial class MainWindow : Window
             try
             {
                 Clipboard.SetImage(exportBitmap);
-                ShowNotification("Image copiée dans le presse-papiers (sans Zebra).", isError: false);
+                string modeLabel = includeAnnotations
+                    ? (annotationCount > 0 ? $"annotée ({annotationCount} élém.)" : "annotée (0 annotation active)")
+                    : "brute";
+                ShowNotification($"Image {modeLabel} copiée dans le presse-papiers.", isError: false);
                 return;
             }
             catch (ExternalException)
@@ -681,25 +825,30 @@ public partial class MainWindow : Window
         ShowNotification("Presse-papiers verrouillé par une autre application.", isError: true);
     }
 
-    private void SaveCurrentFrameToPng()
+    private void SaveFrameToPng(bool includeAnnotations)
     {
-        BitmapSource? exportBitmap = CreateCleanExportBitmap();
+        BitmapSource? exportBitmap = CreateExportBitmap(includeAnnotations, out int annotationCount);
         if (exportBitmap is null)
         {
             ShowNotification("Aucune image disponible à enregistrer.", isError: false);
             return;
         }
 
+        string candidateDir = string.IsNullOrWhiteSpace(_captureDirectory)
+            ? AppSettings.GetDefaultCaptureDirectory()
+            : _captureDirectory;
+
+        if (!CaptureDirectoryValidator.TryEnsureWritable(candidateDir, out string targetDir, out string? writeError))
+        {
+            ShowNotification($"Dossier de capture inaccessible : {writeError}", isError: true, toolTip: candidateDir);
+            return;
+        }
+
         try
         {
-            string targetDir = string.IsNullOrWhiteSpace(_captureDirectory)
-                ? AppSettings.GetDefaultCaptureDirectory()
-                : _captureDirectory;
-
-            Directory.CreateDirectory(targetDir);
-
             DateTime now = DateTime.Now;
-            string filePath = CaptureFileNamer.ResolveUniquePngPath(targetDir, now);
+            string? suffix = includeAnnotations ? "annot" : null;
+            string filePath = CaptureFileNamer.ResolveUniquePngPath(targetDir, now, suffix);
 
             var encoder = new PngBitmapEncoder();
             encoder.Frames.Add(BitmapFrame.Create(exportBitmap));
@@ -707,7 +856,10 @@ public partial class MainWindow : Window
             using var stream = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
             encoder.Save(stream);
 
-            ShowNotification($"PNG enregistré : {Path.GetFileName(filePath)}", isError: false, toolTip: filePath);
+            string tag = includeAnnotations
+                ? (annotationCount > 0 ? "PNG annoté" : "PNG annoté (0 annotation)")
+                : "PNG brut";
+            ShowNotification($"{tag} enregistré : {Path.GetFileName(filePath)}", isError: false, toolTip: filePath);
         }
         catch (Exception ex)
         {
@@ -727,12 +879,52 @@ public partial class MainWindow : Window
             dialog.InitialDirectory = _captureDirectory;
         }
 
-        if (dialog.ShowDialog(this) == true && !string.IsNullOrWhiteSpace(dialog.FolderName))
+        if (dialog.ShowDialog(this) != true || string.IsNullOrWhiteSpace(dialog.FolderName))
         {
-            _captureDirectory = dialog.FolderName;
-            UpdateFolderTooltip();
-            ScheduleSettingsSave();
-            ShowNotification($"Dossier de capture : {_captureDirectory}", isError: false, toolTip: _captureDirectory);
+            return;
+        }
+
+        if (!CaptureDirectoryValidator.TryEnsureWritable(dialog.FolderName, out string validatedPath, out string? errorMessage))
+        {
+            ShowNotification(
+                $"Dossier refusé (écriture impossible) : {errorMessage}",
+                isError: true,
+                toolTip: dialog.FolderName);
+            return;
+        }
+
+        _captureDirectory = validatedPath;
+        UpdateCaptureDirectoryVisuals();
+        SaveSettingsNow();
+        ShowNotification($"Dossier de capture actif : {_captureDirectory}", isError: false, toolTip: _captureDirectory);
+    }
+
+    private void OpenCaptureFolderInExplorer()
+    {
+        string candidateDir = string.IsNullOrWhiteSpace(_captureDirectory)
+            ? AppSettings.GetDefaultCaptureDirectory()
+            : _captureDirectory;
+
+        if (!CaptureDirectoryValidator.TryEnsureWritable(candidateDir, out string validatedPath, out string? errorMessage))
+        {
+            ShowNotification(
+                $"Impossible d'ouvrir le dossier de capture : {errorMessage}",
+                isError: true,
+                toolTip: candidateDir);
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = validatedPath,
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            ShowNotification($"Échec ouverture Explorateur : {ex.Message}", isError: true, toolTip: validatedPath);
         }
     }
 
@@ -753,17 +945,12 @@ public partial class MainWindow : Window
         NotificationText.ToolTip = null;
     }
 
-    private void ScheduleSettingsSave()
+    private void SaveSettingsIfDirty()
     {
-        _settingsDirty = true;
-        _settingsSaveTimer.Stop();
-        _settingsSaveTimer.Start();
-    }
-
-    private void OnSettingsSaveTimerTick(object? sender, EventArgs e)
-    {
-        _settingsSaveTimer.Stop();
-        SaveSettingsNow();
+        if (_settingsDirty)
+        {
+            SaveSettingsNow();
+        }
     }
 
     private void SaveSettingsNow()
@@ -772,6 +959,7 @@ public partial class MainWindow : Window
         {
             Gamma = _lutProcessor.Gamma,
             ZebraEnabled = _lutProcessor.ZebraEnabled,
+            ReticleEnabled = _reticleEnabled,
             FlipHorizontal = _orientation.FlipHorizontal,
             FlipVertical = _orientation.FlipVertical,
             RotationDegrees = _orientation.RotationDegrees,
@@ -799,10 +987,12 @@ public partial class MainWindow : Window
 
         LiveImage.LayoutTransform = BuildOrientationTransform(_orientation);
         UpdateZebraButtonVisuals();
+        UpdateReticleButtonVisuals();
         UpdateOrientationButtonsVisuals();
         UpdateFreezeVisuals();
         UpdateFitButtonVisuals();
-        UpdateFolderTooltip();
+        UpdateCaptureDirectoryVisuals();
+        RefreshAnnotationOverlay();
     }
 
     private void RefreshCameraHeaderAndExposureControls()
@@ -854,9 +1044,13 @@ public partial class MainWindow : Window
         }
     }
 
-    private void UpdateFolderTooltip()
+    private void UpdateCaptureDirectoryVisuals()
     {
-        FolderButton.ToolTip = $"Dossier de capture : {_captureDirectory}";
+        CaptureDirText.Text = CaptureDirectoryValidator.FormatShortDisplay(_captureDirectory);
+        string tip = $"Dossier de capture actif : {_captureDirectory}";
+        CaptureDirText.ToolTip = tip;
+        FolderButton.ToolTip = $"{tip} (cliquer pour modifier)";
+        OpenFolderButton.ToolTip = $"Ouvrir dans l'Explorateur : {_captureDirectory}";
     }
 
     private void UpdateZebraButtonVisuals()
@@ -864,18 +1058,23 @@ public partial class MainWindow : Window
         SetButtonHighlight(ZebraButton, _lutProcessor.ZebraEnabled);
     }
 
+    private void UpdateReticleButtonVisuals()
+    {
+        SetButtonHighlight(ReticleButton, _reticleEnabled);
+    }
+
     private void UpdateOrientationButtonsVisuals()
     {
         SetButtonHighlight(FlipHButton, _orientation.FlipHorizontal);
         SetButtonHighlight(FlipVButton, _orientation.FlipVertical);
-        RotateButton.Content = $"Rot {_orientation.RotationDegrees}° (R)";
+        RotateButton.Content = $"{_orientation.RotationDegrees}° (R)";
         SetButtonHighlight(RotateButton, _orientation.RotationDegrees != 0);
     }
 
     private void UpdateFreezeVisuals()
     {
         FreezeBadge.Visibility = _isFrozen ? Visibility.Visible : Visibility.Collapsed;
-        FreezeButton.Content = _isFrozen ? "Live (Espace)" : "Freeze (Espace)";
+        FreezeButton.Content = _isFrozen ? "Live" : "Freeze";
 
         if (_isFrozen)
         {
@@ -918,12 +1117,30 @@ public partial class MainWindow : Window
 
         ModifierKeys modifiers = Keyboard.Modifiers;
 
-        if (modifiers == ModifierKeys.Control)
+        if (modifiers == (ModifierKeys.Control | ModifierKeys.Shift))
         {
             if (e.Key == Key.C)
             {
-                CopyCurrentFrameToClipboard();
+                CopyFrameToClipboard(includeAnnotations: true);
                 e.Handled = true;
+            }
+
+            return;
+        }
+
+        if (modifiers == ModifierKeys.Control)
+        {
+            switch (e.Key)
+            {
+                case Key.C:
+                    CopyFrameToClipboard(includeAnnotations: false);
+                    e.Handled = true;
+                    break;
+
+                case Key.S:
+                    SaveFrameToPng(includeAnnotations: true);
+                    e.Handled = true;
+                    break;
             }
 
             return;
@@ -943,6 +1160,11 @@ public partial class MainWindow : Window
 
             case Key.A:
                 TriggerAutoExposure();
+                e.Handled = true;
+                break;
+
+            case Key.G:
+                ToggleReticle();
                 e.Handled = true;
                 break;
 
@@ -980,7 +1202,7 @@ public partial class MainWindow : Window
                 break;
 
             case Key.S:
-                SaveCurrentFrameToPng();
+                SaveFrameToPng(includeAnnotations: false);
                 e.Handled = true;
                 break;
         }
@@ -1123,12 +1345,34 @@ public partial class MainWindow : Window
             return;
         }
 
-        SetGamma(e.NewValue);
+        SetGamma(e.NewValue, persistImmediately: false);
     }
 
-    private void OnGammaResetClick(object sender, RoutedEventArgs e) => SetGamma(FrameLutProcessor.DefaultGamma);
+    private void OnGammaSliderDragStarted(object sender, DragStartedEventArgs e)
+    {
+        _isGammaThumbDragging = true;
+    }
+
+    private void OnGammaSliderDragCompleted(object sender, DragCompletedEventArgs e)
+    {
+        _isGammaThumbDragging = false;
+        SaveSettingsIfDirty();
+    }
+
+    private void OnGammaSliderPreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!_isGammaThumbDragging)
+        {
+            SaveSettingsIfDirty();
+        }
+    }
+
+    private void OnGammaResetClick(object sender, RoutedEventArgs e) =>
+        SetGamma(FrameLutProcessor.DefaultGamma, persistImmediately: true);
 
     private void OnZebraClick(object sender, RoutedEventArgs e) => ToggleZebra();
+
+    private void OnReticleClick(object sender, RoutedEventArgs e) => ToggleReticle();
 
     private void OnFlipHClick(object sender, RoutedEventArgs e) => ToggleFlipHorizontal();
 
@@ -1140,11 +1384,17 @@ public partial class MainWindow : Window
 
     private void OnZoom100Click(object sender, RoutedEventArgs e) => SetZoom100();
 
-    private void OnCopyClick(object sender, RoutedEventArgs e) => CopyCurrentFrameToClipboard();
+    private void OnCopyRawClick(object sender, RoutedEventArgs e) => CopyFrameToClipboard(includeAnnotations: false);
 
-    private void OnSavePngClick(object sender, RoutedEventArgs e) => SaveCurrentFrameToPng();
+    private void OnCopyAnnotatedClick(object sender, RoutedEventArgs e) => CopyFrameToClipboard(includeAnnotations: true);
+
+    private void OnSaveRawPngClick(object sender, RoutedEventArgs e) => SaveFrameToPng(includeAnnotations: false);
+
+    private void OnSaveAnnotatedPngClick(object sender, RoutedEventArgs e) => SaveFrameToPng(includeAnnotations: true);
 
     private void OnSelectFolderClick(object sender, RoutedEventArgs e) => SelectCaptureFolder();
+
+    private void OnOpenFolderClick(object sender, RoutedEventArgs e) => OpenCaptureFolderInExplorer();
 
     // --- Télémétrie et barre d'état ---
 
